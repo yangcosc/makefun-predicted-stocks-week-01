@@ -1,0 +1,27 @@
+# systemd user unit template for the predicted-stocks live bot.
+# Install (do not enable beyond the race window):
+#   mkdir -p ~/.config/systemd/user
+#   cp ops/predicted-stocks-bot.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user start predicted-stocks-bot
+# Stop after the 2026-12-30 deadline:
+#   systemctl --user stop predicted-stocks-bot
+# Environment is loaded by ops/run-bot.sh from
+# ~/workspace/makefun/predicted-stocks-runtime/env (outside the repo).
+
+[Unit]
+Description=predicted-stocks-week-01 live bot (predicted.gg)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/workspace/makefun/predicted-stocks-entry
+ExecStart=%h/workspace/makefun/predicted-stocks-entry/ops/run-bot.sh
+Restart=on-failure
+RestartSec=30
+# The order counter lives in STATE_DIR/state.json and survives restarts;
+# a restart mid-session resumes tranche pacing from persisted state.
+
+[Install]
+WantedBy=default.target

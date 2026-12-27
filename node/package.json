@@ -1,0 +1,16 @@
+{
+  "name": "makefun-predicted-stocks-week-01",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Low-volatility core-satellite equities bot for predicted-stocks-week-01 (Node 22, zero dependencies)",
+  "scripts": {
+    "bind": "node bind.mjs",
+    "bind:dry": "node bind.mjs --dry-run",
+    "bot": "node bot.mjs",
+    "test": "node --test test.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
