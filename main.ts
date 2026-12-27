@@ -90,9 +90,17 @@ function main(): void {
     fail(`${inputPath} is ${raw.length} bytes, over the ${MAX_BIND_BYTES}-byte bind_file limit`);
   }
 
+  let text: string;
+  try {
+    // bind_file gate requires valid UTF-8; Buffer.toString would silently
+    // replace invalid bytes and could let a corrupt file through.
+    text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+  } catch {
+    fail(`${inputPath} is not valid UTF-8`);
+  }
   let doc: unknown;
   try {
-    doc = JSON.parse(raw.toString('utf8'));
+    doc = JSON.parse(text);
   } catch (err) {
     fail(`${inputPath} is not valid JSON: ${(err as Error).message}`);
   }

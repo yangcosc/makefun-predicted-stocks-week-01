@@ -24,7 +24,7 @@
 //   PREDICTED_OUT           output path, default ../PREDICTED.json next to repo root
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -148,8 +148,16 @@ async function main(argv) {
       `server echoed client_order_id ${accepted.order.client_order_id}, expected nonce ${nonce}; not writing PREDICTED.json`,
     );
   }
+  // Never overwrite the placeholder with an unsigned receipt: main.ts would
+  // reject it at grading, and the operator would have to re-bind to fix it.
+  if (typeof accepted.receipt.signature !== 'string' ||
+      accepted.receipt.signature.trim() === '') {
+    throw new Error('bind response receipt has no signature; not writing PREDICTED.json');
+  }
   const payload = { handle, order: accepted.order, receipt: accepted.receipt };
-  writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  const tmpPath = `${outPath}.tmp-${process.pid}`;
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, outPath); // atomic: no torn PREDICTED.json on crash
   console.log(`bind receipt written: handle=${handle} nonce=${nonce} order=${accepted.receipt.order_id ?? accepted.order.id} -> ${outPath}`);
 }
 

@@ -2,18 +2,18 @@
 // Run: node --test node/test.mjs   (no network, no credentials)
 
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
 import {
   adjustWeights, brakeMultiplier, computeSignal, computeTargetWeights,
-  currentTrancheSlot, defaultState, loadState, MAX_NAME_WEIGHT,
+  currentTrancheSlot, defaultState, formatSellQty, loadState, MAX_NAME_WEIGHT,
   MAX_TOTAL_WEIGHT, minOrderUsd, nextClientOrderId, parseAccount,
-  parsePositions, parseStooqDailyCsv, parseStooqQuoteCsv, parseYahooChart,
-  planOrders, priceIsSane, realizedVol, saveState, sessionInfo, sma,
-  volScale,
+  parsePositions, parseStooqDailyCsv, parseStooqQuoteCsv,
+  parseStooqQuoteCsvDated, parseYahooChart, planOrders, priceIsFresh,
+  priceIsSane, realizedVol, saveState, sessionInfo, sma, volScale,
 } from './bot.mjs';
 import { buildBindOrder, computeBindNonce, toLowerBase32 } from './bind.mjs';
 
@@ -135,7 +135,8 @@ test('tranche pacing: first slot buys a slice, not the whole target', () => {
 test('one tranche per symbol per slot', () => {
   const { orders } = planOrders({
     equity: EQUITY, prices: PRICES, positions: NO_POS, weights: FULL_W,
-    etMinutes: 9 * 60 + 40, trancheDone: new Set(['SPY', 'AAPL', 'NVDA']),
+    etMinutes: 9 * 60 + 40, sessionOrders: 3, totalOrders: 3, sessionsLeft: 3,
+    trancheDone: new Set(['SPY', 'AAPL', 'NVDA']),
   });
   assert.equal(orders.length, 0);
 });
@@ -308,8 +309,13 @@ test('yahoo chart parsing drops null closes', () => {
   const parsed = parseYahooChart(doc);
   assert.equal(parsed.price, 740.23);
   assert.deepEqual(parsed.closes, [730.1, 735.2, 740.23]);
-  assert.deepEqual(parseYahooChart({}), { price: null, closes: [] });
-  assert.deepEqual(parseYahooChart(null), { price: null, closes: [] });
+  assert.deepEqual(parseYahooChart({}), { price: null, closes: [], marketTime: null });
+  assert.deepEqual(parseYahooChart(null), { price: null, closes: [], marketTime: null });
+  const timed = parseYahooChart({
+    chart: { result: [{ meta: { regularMarketPrice: 10, regularMarketTime: 1767000000 },
+      indicators: { quote: [{ close: [9, 10] }] } }] },
+  });
+  assert.equal(timed.marketTime, 1767000000);
 });
 
 test('price sanity: positive and within 20% of reference', () => {
@@ -353,7 +359,6 @@ test('client_order_id counter persists across restarts, never repeats', () => {
     assert.equal(id1, 'mf1.deadbeef.1');
     assert.equal(id2, 'mf1.deadbeef.2');
     assert.match(id2, /^mf1\.[0-9a-f]{8}\.\d+$/);
-    // Corrupt state file falls back to defaults instead of crashing.
     saveState(dir, reloaded);
     assert.equal(loadState(dir).seq, 2);
   } finally {
@@ -391,4 +396,111 @@ test('bind order is the never-filling BTC-USD resting limit', () => {
     limit_price: '1',
     time_in_force: 'gtc',
   });
+});
+
+// --- reviser fixes -----------------------------------------------------------
+
+test('fill floor: last-session late start keeps splitting past trancheDone', () => {
+  // First cycle 15:30 on the last session: 3 capped tranche buys.
+  const first = planOrders({
+    equity: EQUITY, prices: PRICES, positions: NO_POS, weights: FULL_W,
+    etMinutes: 15 * 60 + 30, sessionOrders: 0, totalOrders: 0, sessionsLeft: 1,
+  });
+  assert.equal(first.orders.length, 3);
+  // Next cycle the tranche slots are used up, but 12 orders are still owed:
+  // split buys must continue or the >=10 fills gate is unreachable.
+  const held = {
+    SPY: { qty: 8000 / 700 }, AAPL: { qty: 8000 / 250 }, NVDA: { qty: 8000 / 180 },
+  };
+  const next = planOrders({
+    equity: EQUITY, prices: PRICES, positions: held, weights: FULL_W,
+    etMinutes: 15 * 60 + 32, sessionOrders: 3, totalOrders: 3, sessionsLeft: 1,
+    trancheDone: new Set(['SPY', 'AAPL', 'NVDA']),
+  });
+  assert.equal(next.orders.length, 3);
+  assert.ok(next.orders.every((o) => o.reason === 'fill-floor-split' && o.side === 'buy'));
+});
+
+test('fill floor: urgent when today owes more than a normal session', () => {
+  // Missed session 1 entirely: on session 2 morning (before 13:05) the
+  // floor is already active because today owes 10, not 5.
+  const held = { SPY: { qty: (0.18 * EQUITY) / 700 }, AAPL: { qty: 0 }, NVDA: { qty: 0 } };
+  const { orders } = planOrders({
+    equity: EQUITY, prices: PRICES, positions: held,
+    weights: { SPY: 0.18, AAPL: 0, NVDA: 0 }, etMinutes: 10 * 60,
+    sessionOrders: 0, totalOrders: 0, sessionsLeft: 2,
+  });
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].reason, 'fill-floor-trim');
+  // Normal first session morning: no urgency, no trim churn.
+  const calm = planOrders({
+    equity: EQUITY, prices: PRICES, positions: held,
+    weights: { SPY: 0.18, AAPL: 0, NVDA: 0 }, etMinutes: 10 * 60,
+    sessionOrders: 0, totalOrders: 0, sessionsLeft: 3,
+  });
+  assert.equal(calm.orders.length, 0);
+});
+
+test('fill floor stops once the total target is projected to be met', () => {
+  const held = { SPY: { qty: (0.18 * EQUITY) / 700 }, AAPL: { qty: 0 }, NVDA: { qty: 0 } };
+  const { orders } = planOrders({
+    equity: EQUITY, prices: PRICES, positions: held,
+    weights: { SPY: 0.18, AAPL: 0, NVDA: 0 }, etMinutes: 14 * 60,
+    sessionOrders: 0, totalOrders: 15, sessionsLeft: 1,
+  });
+  assert.equal(orders.length, 0);
+});
+
+test('small equity: $10 band floor lets tranches reach the fills gate', () => {
+  assert.equal(minOrderUsd(250), 10);
+  assert.equal(minOrderUsd(10000), 50); // 0.5% band dominates from $2k up
+  const { orders } = planOrders({
+    equity: 250, prices: PRICES, positions: NO_POS, weights: FULL_W,
+    etMinutes: 9 * 60 + 40, sessionOrders: 0, totalOrders: 0, sessionsLeft: 3,
+  });
+  assert.equal(orders.length, 3);
+  assert.ok(orders.every((o) => o.notionalUsd >= 10 && o.notionalUsd <= 0.08 * 250));
+});
+
+test('full-exit sells carry exact held qty; sell qty never rounds up', () => {
+  const held = { SPY: { qty: 0 }, AAPL: { qty: 40.1234567, avgEntry: 270 }, NVDA: { qty: 0 } };
+  const { orders } = planOrders({
+    equity: EQUITY, prices: PRICES, positions: held,
+    weights: FULL_W, etMinutes: 11 * 60,
+  });
+  const stop = orders.find((o) => o.symbol === 'AAPL');
+  assert.equal(stop.qty, 40.1234567);
+  assert.equal(formatSellQty(40.1234567), '40.123456'); // floored, not 40.123457
+  assert.equal(formatSellQty(0.5), '0.500000');
+});
+
+test('price freshness: stale quotes are rejected, fresh ones pass', () => {
+  const nowMs = Date.parse('2026-12-28T15:00:00Z');
+  assert.equal(priceIsFresh(nowMs / 1000 - 600, nowMs), true); // 10 min old
+  assert.equal(priceIsFresh(nowMs / 1000 - 46 * 60, nowMs), false);
+  assert.equal(priceIsFresh(nowMs / 1000 - 4 * 86400, nowMs), false); // Friday close
+  assert.equal(priceIsFresh(null, nowMs), false);
+  const dated = parseStooqQuoteCsvDated(
+    'Symbol,Date,Time,Open,High,Low,Close,Volume\nSPY.US,2026-12-24,22:00:00,1,1,1,740.23,1\n');
+  assert.deepEqual(dated, { price: 740.23, date: '2026-12-24' });
+});
+
+test('corrupt state recovers counter from backup; double corruption refuses', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'psw-state-'));
+  try {
+    const state = defaultState();
+    nextClientOrderId(state, 'deadbeef');
+    saveState(dir, state); // seq=1
+    nextClientOrderId(state, 'deadbeef');
+    saveState(dir, state); // seq=2, .bak holds seq=1
+    writeFileSync(join(dir, 'state.json'), '{torn', 'utf8');
+    assert.equal(loadState(dir).seq, 1); // backup, never a reset to 0
+    writeFileSync(join(dir, 'state.json.bak'), '{torn', 'utf8');
+    assert.throws(() => loadState(dir), /refusing to reset the order counter/);
+    // A state file with a non-numeric counter is corrupt, not fresh.
+    writeFileSync(join(dir, 'state.json'), '{"seq":"x"}', 'utf8');
+    assert.throws(() => loadState(dir), /refusing to reset/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
